@@ -1,0 +1,670 @@
+(in-package #:collab-backend-sql)
+
+;;; SQL-STORE: every collab-protocol op on the tables of schema.lisp.
+;;;
+;;; The database is the only state. A new store object on the same file
+;;; sees every record, and the cursor and task counters continue.
+;;;
+;;; Each op checks its arguments, reads the clock, then does its table work
+;;; under the object's lock. An op that writes runs in one transaction
+;;; begun IMMEDIATE (SQLite takes the write lock first), so a read-check-
+;;; write such as TAKE-TASK is atomic against every other connection.
+;;; The locked part returns a result or a condition object; conditions are
+;;; signalled after the commit and the lock release, so a handler may call
+;;; the store. A restart runs its own transaction.
+;;;
+;;; Expiry is a query filter (live while now < expires_at): expired rows
+;;; stay until a write replaces them. Sorting is done in Lisp, with the
+;;; protocol's own orders (STRING<, VERSION<).
+;;;
+;;; WAIT-MESSAGES: a post through this object wakes its waiters at once.
+;;; Posts through other objects or processes are seen by polling the
+;;; table every POLL-INTERVAL seconds, within the waiter's timeout.
+
+(defclass sql-store (c:collab-store)
+  ((connection :initarg :connection :reader sql-store-connection
+               :documentation "The SQL-PROTOCOL connection the store works on.")
+   (owns-connection :initarg :owns-connection :initform nil
+                    :reader %owns-connection-p
+                    :documentation "True when CLOSE-STORE disconnects it.")
+   (poll-interval :initarg :poll-interval :initform 1/4
+                  :reader sql-store-poll-interval
+                  :documentation "Seconds between board reads while
+                  WAIT-MESSAGES waits for posts from other connections.")
+   (lock :initform (cc:make-lock :name "collab sql store") :reader %lock
+         :documentation "Serializes this object's use of its connection.")
+   (wake-lock :initform (cc:make-lock :name "collab sql board") :reader %wake-lock)
+   (wakeup :initform (cc:make-condition-variable :name "collab sql board")
+           :reader %wakeup)
+   (posts :initform 0 :accessor %posts
+          :documentation "Posts made through this object, under WAKE-LOCK."))
+  (:documentation "A COLLAB-STORE in SQL tables. Make it with MAKE-SQL-STORE;
+close it with CLOSE-STORE."))
+
+(setf (documentation 'sql-store-connection 'function)
+      "→ the SQL-PROTOCOL connection STORE works on."
+      (documentation 'sql-store-poll-interval 'function)
+      "→ the seconds between board reads while WAIT-MESSAGES waits.")
+
+(defun make-sql-store (&key database-name connection clock lease
+                         (busy-timeout 5000) (poll-interval 1/4) (ensure-schema t))
+  "→ a SQL-STORE on the SQLite file DATABASE-NAME (opened here, closed by
+CLOSE-STORE), or on CONNECTION, an open SQL-PROTOCOL :SQLITE3 connection
+the caller keeps. CLOCK (a function of no arguments → seconds) and LEASE
+(default time to live, seconds) are as for MAKE-MEMORY-STORE. BUSY-TIMEOUT:
+milliseconds a writer waits for another connection's lock. POLL-INTERVAL:
+seconds between board reads in WAIT-MESSAGES. ENSURE-SCHEMA (default T)
+creates the tables when missing; with NIL the database must have them."
+  (check-type database-name (or null string pathname))
+  (check-type clock (or null function symbol))
+  (check-type lease (or null (real 0)))
+  (check-type busy-timeout (integer 0))
+  (check-type poll-interval (real (0)))
+  (when (eq (null database-name) (null connection))
+    (error 'sql-store-error
+           :message "make-sql-store takes one of :database-name or :connection."))
+  (when connection
+    (check-type connection sql:sql-connection)
+    (unless (eq :sqlite3 (sql:connection-driver connection))
+      (error 'sql-store-error
+             :message (format nil "collab-backend-sql 0.1 works on SQLite only, not ~S."
+                              (sql:connection-driver connection)))))
+  (let ((owned (null connection))
+        (connection (or connection
+                        (sql:connect :driver :sqlite3
+                                     :database-name (namestring database-name)))))
+    (handler-bind ((error (lambda (e)
+                            (declare (ignore e))
+                            (when owned (sql:disconnect connection)))))
+      (%run connection (format nil "PRAGMA busy_timeout = ~D" busy-timeout))
+      (if ensure-schema
+          (ensure-schema connection)
+          (let ((found (schema-version connection)))
+            (unless (eql found +schema-version+)
+              (error 'schema-version-mismatch :found found
+                                              :supported +schema-version+))))
+      (apply #'make-instance 'sql-store
+             :connection connection :owns-connection owned
+             :poll-interval poll-interval
+             (append (when clock (list :clock clock))
+                     (when lease (list :lease lease)))))))
+
+(defun close-store (store)
+  "Close STORE's connection when MAKE-SQL-STORE opened it. → NIL."
+  (check-type store sql-store)
+  (when (%owns-connection-p store)
+    (cc:with-lock ((%lock store))
+      (sql:disconnect (sql-store-connection store))))
+  nil)
+
+(defmacro with-sql-store ((var &rest args) &body body)
+  "Run BODY with VAR bound to (MAKE-SQL-STORE . ARGS), closed on exit."
+  `(let ((,var (make-sql-store ,@args)))
+     (unwind-protect (progn ,@body)
+       (close-store ,var))))
+
+(defmacro %with-db ((connection store) &body body)
+  "BODY with CONNECTION bound, under STORE's lock."
+  (let ((s (gensym "STORE")))
+    `(let ((,s ,store))
+       (cc:with-lock ((%lock ,s))
+         (let ((,connection (sql-store-connection ,s)))
+           ,@body)))))
+
+(defmacro %with-write ((connection store) &body body)
+  "BODY in one IMMEDIATE transaction, under STORE's lock."
+  `(%with-db (,connection ,store)
+     (sql:with-transaction (,connection :mode :immediate)
+       ,@body)))
+
+(defun %wake (store)
+  "Wake the WAIT-MESSAGES callers of STORE after a committed post."
+  (cc:with-lock ((%wake-lock store))
+    (incf (%posts store))
+    (cc:condition-broadcast (%wakeup store))))
+
+;;; Argument types, as the protocol states them.
+
+(deftype %name () 'string)
+(deftype %optional-name () '(or null string))
+(deftype %ttl () '(or null (real 0)))
+(deftype %plain-data () '(satisfies c:plain-data-p))
+(deftype %plain-list () '(and list (satisfies c:plain-data-p)))
+
+(defun %topic-list-p (x)
+  (and (listp x)
+       (handler-case (every #'c:topicp x)
+         (type-error () nil))))
+
+(deftype %topic-list () '(and list (satisfies %topic-list-p)))
+
+(defparameter +lane-states+ '(:working :idle :paused))
+(defparameter +task-states+ '(:open :taken :done))
+(defparameter +outcomes+ '(:pass :fail))
+(defparameter +kinds+ '(:notice :question :warning))
+
+;;; Rows to records
+
+(defun %host (row)
+  (make-instance 'c:host :id (getf row :id) :os (getf row :os) :arch (getf row :arch)
+                         :offers (decode-data (getf row :offers))
+                         :last-seen (getf row :last_seen)))
+
+(defun %announcement (row)
+  (make-instance 'c:announcement
+                 :lane (getf row :lane) :host (getf row :host) :repo (getf row :repo)
+                 :path (getf row :path) :item (getf row :item) :branch (getf row :branch)
+                 :pids (decode-data (getf row :pids))
+                 :state (decode-keyword (getf row :state) +lane-states+)
+                 :expires-at (getf row :expires_at) :ttl (getf row :ttl)))
+
+(defun %reservation (row)
+  (make-instance 'c:reservation :repo (getf row :repo) :version (getf row :version)
+                                :lane (getf row :lane)
+                                :expires-at (getf row :expires_at)))
+
+(defun %message (row)
+  (make-instance 'c:message
+                 :cursor (getf row :cursor) :time (getf row :time)
+                 :topic (decode-data (getf row :topic))
+                 :kind (decode-keyword (getf row :kind) +kinds+)
+                 :text (getf row :text) :author (getf row :author) :host (getf row :host)
+                 :data (decode-data (getf row :data))))
+
+(defun %task (row)
+  (make-instance 'c:task
+                 :id (getf row :id) :what (getf row :what) :asker (getf row :asker)
+                 :asker-host (getf row :asker_host) :item (getf row :item)
+                 :needs (decode-data (getf row :needs))
+                 :data (decode-data (getf row :data))
+                 :state (decode-keyword (getf row :state) +task-states+)
+                 :taker (getf row :taker) :taker-host (getf row :taker_host)
+                 :outcome (decode-keyword (getf row :outcome) +outcomes+)
+                 :log (getf row :log) :ref (getf row :ref)
+                 :posted-at (getf row :posted_at)))
+
+(defun %by-lane (records)
+  (sort records #'string< :key #'c:announcement-lane))
+
+;;; Hosts
+
+(defmethod c:register-host ((store sql-store) id &key os arch offers)
+  (check-type id %name)
+  (check-type os %optional-name)
+  (check-type arch %optional-name)
+  (check-type offers %plain-list)
+  (let ((now (c:store-now store)))
+    (%with-db (db store)
+      (%run db "INSERT OR REPLACE INTO collab_host (id, os, arch, offers, last_seen)
+ VALUES (?, ?, ?, ?, ?)"
+            (list id os arch (encode-data offers) (encode-time now)))
+      (%host (%row db "SELECT * FROM collab_host WHERE id = ?" (list id))))))
+
+(defmethod c:find-host ((store sql-store) id)
+  (check-type id %name)
+  (let ((row (%with-db (db store)
+               (%row db "SELECT * FROM collab_host WHERE id = ?" (list id)))))
+    (and row (%host row))))
+
+(defmethod c:list-hosts ((store sql-store))
+  (sort (mapcar #'%host (%with-db (db store)
+                          (%rows db "SELECT * FROM collab_host")))
+        #'string< :key #'c:host-id))
+
+;;; Presence
+
+(defun %live-lane-row (db lane now)
+  (%row db "SELECT * FROM collab_lane WHERE lane = ? AND expires_at > ?"
+        (list lane (encode-time now))))
+
+(defun %live-lane-rows (db now &key host repo)
+  (%rows db (format nil "SELECT * FROM collab_lane WHERE expires_at > ?~@[ AND host = ?~*~]~@[ AND repo = ?~*~]"
+                    host repo)
+         (append (list (encode-time now))
+                 (when host (list host))
+                 (when repo (list repo)))))
+
+(defmethod c:announce ((store sql-store) lane host
+                       &key repo path item branch pids (state :working) ttl)
+  (check-type lane %name)
+  (check-type host %name)
+  (check-type repo %optional-name)
+  (check-type path %optional-name)
+  (check-type item %optional-name)
+  (check-type branch %optional-name)
+  (check-type pids %plain-list)
+  (check-type state (member :working :idle :paused))
+  (check-type ttl %ttl)
+  (let* ((now (c:store-now store))
+         (ttl (or ttl (c:store-lease store))))
+    (destructuring-bind (record holders)
+        (%with-write (db store)
+          (%run db "INSERT OR REPLACE INTO collab_lane
+ (lane, host, repo, path, item, branch, pids, state, expires_at, ttl)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                (list lane host repo path item branch (encode-data pids)
+                      (encode-keyword state) (encode-time (+ now ttl)) (encode-time ttl)))
+          (list (%announcement (%row db "SELECT * FROM collab_lane WHERE lane = ?" (list lane)))
+                (when path
+                  (loop for row in (%live-lane-rows db now :host host)
+                        when (and (not (equal (getf row :lane) lane))
+                                  (getf row :path)
+                                  (c:same-path-p path (getf row :path)))
+                          collect (getf row :lane)))))
+      (when holders
+        (warn 'c:checkout-shared :announcement record
+                                 :holders (sort holders #'string<)))
+      record)))
+
+(defmethod c:heartbeat ((store sql-store) lane &key (state nil state-p) (pids nil pids-p))
+  (check-type lane %name)
+  (when state-p (check-type state (member :working :idle :paused)))
+  (when pids-p (check-type pids %plain-list))
+  (let* ((now (c:store-now store))
+         (record
+           (%with-write (db store)
+             (let ((old (%live-lane-row db lane now)))
+               (when old
+                 (%run db "UPDATE collab_lane SET expires_at = ?, state = ?, pids = ? WHERE lane = ?"
+                       (list (encode-time (+ now (getf old :ttl)))
+                             (if state-p (encode-keyword state) (getf old :state))
+                             (if pids-p (encode-data pids) (getf old :pids))
+                             lane))
+                 (%announcement (%row db "SELECT * FROM collab_lane WHERE lane = ?"
+                                      (list lane))))))))
+    (or record
+        (error 'c:lane-not-found :lane lane))))
+
+(defmethod c:release-lane ((store sql-store) lane)
+  (check-type lane %name)
+  (let ((now (c:store-now store)))
+    (%with-write (db store)
+      (let ((live (%live-lane-row db lane now)))
+        (%run db "DELETE FROM collab_lane WHERE lane = ?" (list lane))
+        (%run db "DELETE FROM collab_reservation WHERE lane = ?" (list lane))
+        (and live t)))))
+
+(defmethod c:find-announcement ((store sql-store) lane)
+  (check-type lane %name)
+  (let* ((now (c:store-now store))
+         (row (%with-db (db store) (%live-lane-row db lane now))))
+    (and row (%announcement row))))
+
+(defmethod c:list-announcements ((store sql-store) &key host repo)
+  (check-type host %optional-name)
+  (check-type repo %optional-name)
+  (let ((now (c:store-now store)))
+    (%by-lane (mapcar #'%announcement
+                      (%with-db (db store)
+                        (%live-lane-rows db now :host host :repo repo))))))
+
+(defmethod c:who ((store sql-store) &key host pid path repo)
+  (check-type host %optional-name)
+  (check-type pid (or null integer))
+  (check-type path %optional-name)
+  (check-type repo %optional-name)
+  (let ((now (c:store-now store)))
+    (%by-lane
+     (remove-if-not (lambda (a)
+                      (and (or (null pid) (member pid (c:announcement-pids a)))
+                           (or (null path)
+                               (and (c:announcement-path a)
+                                    (c:path-inside-p path (c:announcement-path a))))))
+                    (mapcar #'%announcement
+                            (%with-db (db store)
+                              (%live-lane-rows db now :host host :repo repo)))))))
+
+;;; Version reservations
+
+(defun %blocker (db repo version lane now)
+  "→ :PUBLISHED, the name of another live holder, or NIL when LANE may
+reserve VERSION of REPO."
+  (if (%row db "SELECT cursor FROM collab_published WHERE repo = ? AND version = ?"
+            (list repo version))
+      :published
+      (let ((r (%row db "SELECT lane FROM collab_reservation
+ WHERE repo = ? AND version = ? AND expires_at > ?"
+                     (list repo version (encode-time now)))))
+        (cond ((null r) nil)
+              ((equal (getf r :lane) lane) nil)
+              (t (getf r :lane))))))
+
+(defun %reserve (db repo version lane ttl now scan)
+  "In a write transaction: reserve VERSION, or with SCAN the first free
+version after it. → the reservation, or NIL and the refusal condition."
+  (let ((v version))
+    (when scan
+      (loop do (setf v (c:next-version v))
+            while (%blocker db repo v lane now)))
+    (let ((blocker (%blocker db repo v lane now)))
+      (cond ((eq blocker :published)
+             (values nil (make-condition 'c:version-published :repo repo :version v)))
+            (blocker
+             (values nil (make-condition 'c:version-held :repo repo :version v
+                                                         :holder blocker)))
+            (t
+             (%run db "INSERT OR REPLACE INTO collab_reservation (repo, version, lane, expires_at)
+ VALUES (?, ?, ?, ?)"
+                   (list repo v lane (encode-time (+ now ttl))))
+             (%reservation (%row db "SELECT * FROM collab_reservation WHERE repo = ? AND version = ?"
+                                 (list repo v))))))))
+
+(defun %read-version ()
+  (format *query-io* "Version: ")
+  (force-output *query-io*)
+  (list (read-line *query-io*)))
+
+(defmethod c:reserve-version ((store sql-store) repo version lane &key ttl)
+  (check-type repo %name)
+  (check-type version c:version-string)
+  (check-type lane %name)
+  (check-type ttl %ttl)
+  (let ((now (c:store-now store))
+        (lease (or ttl (c:store-lease store))))
+    (multiple-value-bind (reservation refusal)
+        (%with-write (db store)
+          (%reserve db repo version lane lease now nil))
+      (or reservation
+          (restart-case (error refusal)
+            (c:take-next-version ()
+              :report "Reserve the first free version after the refused one."
+              (let ((now (c:store-now store)))
+                (values (%with-write (db store)
+                          (%reserve db repo version lane lease now t)))))
+            (use-value (other)
+              :report "Reserve another version instead."
+              :interactive %read-version
+              (c:reserve-version store repo other lane :ttl ttl)))))))
+
+(defmethod c:release-version ((store sql-store) repo version lane)
+  (check-type repo %name)
+  (check-type version c:version-string)
+  (check-type lane %name)
+  (let ((now (c:store-now store)))
+    (%with-write (db store)
+      (let ((r (%row db "SELECT * FROM collab_reservation WHERE repo = ? AND version = ?"
+                     (list repo version))))
+        (cond ((null r) nil)
+              ((not (< now (getf r :expires_at)))
+               (%run db "DELETE FROM collab_reservation WHERE repo = ? AND version = ?"
+                     (list repo version))
+               nil)
+              ((equal (getf r :lane) lane)
+               (%run db "DELETE FROM collab_reservation WHERE repo = ? AND version = ?"
+                     (list repo version))
+               t)
+              (t nil))))))
+
+(defun %reservation< (a b)
+  (let ((ra (c:reservation-repo a))
+        (rb (c:reservation-repo b)))
+    (cond ((string< ra rb) t)
+          ((string< rb ra) nil)
+          (t (c:version< (c:reservation-version a) (c:reservation-version b))))))
+
+(defmethod c:list-reservations ((store sql-store) &key repo)
+  (check-type repo %optional-name)
+  (let ((now (c:store-now store)))
+    (sort (mapcar #'%reservation
+                  (%with-db (db store)
+                    (%rows db (format nil "SELECT * FROM collab_reservation WHERE expires_at > ?~@[ AND repo = ?~*~]"
+                                      repo)
+                           (list* (encode-time now) (when repo (list repo))))))
+          #'%reservation<)))
+
+;;; Board
+
+(defun %post (db now topic kind text author host data)
+  "In a write transaction: append a message. → the message."
+  (let ((cursor (1+ (getf (%row db "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM collab_message")
+                          :cursor))))
+    (%run db "INSERT INTO collab_message (cursor, time, topic, kind, text, author, host, data)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+          (list cursor (encode-time now) (encode-data topic) (encode-keyword kind)
+                text author host (encode-data data)))
+    (%message (%row db "SELECT * FROM collab_message WHERE cursor = ?" (list cursor)))))
+
+(defun %message-at (db cursor)
+  (%message (%row db "SELECT * FROM collab_message WHERE cursor = ?" (list cursor))))
+
+(defmethod c:mark-published ((store sql-store) repo version &key lane host)
+  (check-type repo %name)
+  (check-type version c:version-string)
+  (check-type lane %optional-name)
+  (check-type host %optional-name)
+  (let ((now (c:store-now store)))
+    (multiple-value-bind (message posted)
+        (%with-write (db store)
+          (%run db "DELETE FROM collab_reservation WHERE repo = ? AND version = ?"
+                (list repo version))
+          (let ((published (%row db "SELECT cursor FROM collab_published WHERE repo = ? AND version = ?"
+                                 (list repo version))))
+            (if published
+                (values (%message-at db (getf published :cursor)) nil)
+                (let ((message (%post db now (list :repo repo) :notice
+                                      (format nil "~A ~A is published." repo version)
+                                      lane host
+                                      (list :event :published :repo repo :version version))))
+                  (%run db "INSERT INTO collab_published (repo, version, cursor) VALUES (?, ?, ?)"
+                        (list repo version (c:message-cursor message)))
+                  (values message t)))))
+      (when posted (%wake store))
+      message)))
+
+(defmethod c:version-published-p ((store sql-store) repo version)
+  (check-type repo %name)
+  (check-type version c:version-string)
+  (and (%with-db (db store)
+         (%row db "SELECT cursor FROM collab_published WHERE repo = ? AND version = ?"
+               (list repo version)))
+       t))
+
+(defmethod c:mark-repo-created ((store sql-store) repo &key lane host)
+  (check-type repo %name)
+  (check-type lane %optional-name)
+  (check-type host %optional-name)
+  (let* ((now (c:store-now store))
+         (message (%with-write (db store)
+                    (%post db now :everyone :notice
+                           (format nil "New repository ~A." repo)
+                           lane host
+                           (list :event :repo-created :repo repo)))))
+    (%wake store)
+    message))
+
+(defmethod c:post-message ((store sql-store) topic kind text &key author host data)
+  (check-type topic c:topic)
+  (check-type kind c:board-kind)
+  (check-type text string)
+  (check-type author %optional-name)
+  (check-type host %optional-name)
+  (check-type data %plain-data)
+  (let* ((now (c:store-now store))
+         (message (%with-write (db store)
+                    (%post db now topic kind text author host data))))
+    (%wake store)
+    message))
+
+(defun %check-read-args (after topics limit)
+  (check-type after (integer 0))
+  (check-type topics %topic-list)
+  (check-type limit (or null (integer 1)))
+  (values after topics limit))
+
+(defun %read (store after topics limit)
+  "→ the matching messages after AFTER and the cursor of the last one, or
+AFTER."
+  (let ((messages
+          (mapcar #'%message
+                  (%with-db (db store)
+                    (%rows db (format nil "SELECT * FROM collab_message WHERE cursor > ?~
+~@[ AND topic IN (~{~*?~^, ~})~] ORDER BY cursor~:[~; LIMIT ?~]"
+                                      topics (and limit t))
+                           (append (list after)
+                                   (mapcar #'encode-data topics)
+                                   (when limit (list limit))))))))
+    (values messages
+            (if messages (c:message-cursor (car (last messages))) after))))
+
+(defmethod c:read-messages ((store sql-store) &key (after 0) topics limit)
+  (multiple-value-setq (after topics limit) (%check-read-args after topics limit))
+  (%read store after topics limit))
+
+(defmethod c:wait-messages ((store sql-store) &key (after 0) topics limit (timeout 30))
+  (multiple-value-setq (after topics limit) (%check-read-args after topics limit))
+  (check-type timeout (real 0))
+  (let ((deadline (+ (get-internal-real-time)
+                     (* timeout internal-time-units-per-second))))
+    (loop
+      (let ((seen (cc:with-lock ((%wake-lock store)) (%posts store))))
+        (multiple-value-bind (messages cursor) (%read store after topics limit)
+          (when messages
+            (return (values messages cursor))))
+        (let ((left (/ (- deadline (get-internal-real-time))
+                       internal-time-units-per-second)))
+          (when (<= left 0)
+            (return (values nil after)))
+          (cc:with-lock ((%wake-lock store))
+            (when (= seen (%posts store))
+              (cc:condition-wait (%wakeup store) (%wake-lock store)
+                                 :timeout (min left (sql-store-poll-interval store))))))))))
+
+(defmethod c:board-cursor ((store sql-store))
+  (getf (%with-db (db store)
+          (%row db "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM collab_message"))
+        :cursor))
+
+;;; Work queue
+
+(defun %task-at (db id)
+  (let ((row (%row db "SELECT * FROM collab_task WHERE id = ?" (list id))))
+    (and row (%task row))))
+
+(defmethod c:post-task ((store sql-store) what asker &key host item needs data)
+  (check-type what string)
+  (check-type asker %name)
+  (check-type host %optional-name)
+  (check-type item %optional-name)
+  (check-type needs %plain-list)
+  (check-type data %plain-data)
+  (let ((now (c:store-now store)))
+    (%with-write (db store)
+      (let ((id (1+ (getf (%row db "SELECT COALESCE(MAX(id), 0) AS id FROM collab_task") :id))))
+        (%run db "INSERT INTO collab_task (id, what, asker, asker_host, item, needs, data, state, posted_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)"
+              (list id what asker host item (encode-data needs) (encode-data data)
+                    (encode-time now)))
+        (%task-at db id)))))
+
+(defun %take (db id lane host)
+  "In a write transaction: task ID taken by LANE on HOST. → the task."
+  (%run db "UPDATE collab_task SET state = 'taken', taker = ?, taker_host = ? WHERE id = ?"
+        (list lane host id))
+  (%task-at db id))
+
+(defun %take-oldest (db lane host offers)
+  "In a write transaction: take the oldest open task whose needs fit
+OFFERS. → the task or NIL."
+  (loop for row in (%rows db "SELECT id, needs FROM collab_task WHERE state = 'open' ORDER BY id")
+        when (c:fits-p (decode-data (getf row :needs)) offers)
+          do (return (%take db (getf row :id) lane host))))
+
+(defmethod c:take-task ((store sql-store) lane &key host (offers nil offers-p) id)
+  (check-type lane %name)
+  (check-type host %optional-name)
+  (when offers-p (check-type offers %plain-list))
+  (check-type id (or null integer))
+  (multiple-value-bind (task refusal offers)
+      (%with-write (db store)
+        (let ((offers (if offers-p
+                          offers
+                          (let ((known (and host (%row db "SELECT offers FROM collab_host WHERE id = ?"
+                                                       (list host)))))
+                            (and known (decode-data (getf known :offers)))))))
+          (if (null id)
+              (values (%take-oldest db lane host offers) nil offers)
+              (let ((task (%task-at db id)))
+                (cond ((null task)
+                       (values nil (make-condition 'c:task-not-found :id id) offers))
+                      ((not (eq :open (c:task-state task)))
+                       (values nil (make-condition 'c:task-already-taken
+                                                   :id id :taker (c:task-taker task))
+                               offers))
+                      (t (values (%take db id lane host) nil offers)))))))
+    (cond ((null refusal) task)
+          ((typep refusal 'c:task-already-taken)
+           (restart-case (error refusal)
+             (c:take-next-task ()
+               :report "Take the oldest open task that fits instead."
+               (%with-write (db store)
+                 (%take-oldest db lane host offers)))))
+          (t (error refusal)))))
+
+(defun %held-refusal (task id lane)
+  "→ the refusal when LANE does not hold TASK (ID), else NIL."
+  (cond ((null task) (make-condition 'c:task-not-found :id id))
+        ((not (and (eq :taken (c:task-state task))
+                   (equal lane (c:task-taker task))))
+         (make-condition 'c:task-not-held :id id :lane lane :taker (c:task-taker task)))
+        (t nil)))
+
+(defmethod c:report-result ((store sql-store) id lane outcome &key log ref)
+  (check-type id integer)
+  (check-type lane %name)
+  (check-type outcome (member :pass :fail))
+  (check-type log %optional-name)
+  (check-type ref %optional-name)
+  (let ((now (c:store-now store)))
+    (multiple-value-bind (task refusal)
+        (%with-write (db store)
+          (let* ((old (%task-at db id))
+                 (refusal (%held-refusal old id lane)))
+            (if refusal
+                (values nil refusal)
+                (progn
+                  (%run db "UPDATE collab_task SET state = 'done', outcome = ?, log = ?, ref = ? WHERE id = ?"
+                        (list (encode-keyword outcome) log ref id))
+                  (%post db now (list :lane (c:task-asker old)) :notice
+                         (format nil "Task ~D: ~(~A~)." id outcome)
+                         lane (c:task-taker-host old)
+                         (list :event :task-done :task id :outcome outcome))
+                  (values (%task-at db id) nil)))))
+      (when refusal
+        (error refusal))
+      (%wake store)
+      task)))
+
+(defmethod c:release-task ((store sql-store) id lane)
+  (check-type id integer)
+  (check-type lane %name)
+  (multiple-value-bind (task refusal)
+      (%with-write (db store)
+        (let* ((old (%task-at db id))
+               (refusal (%held-refusal old id lane)))
+          (if refusal
+              (values nil refusal)
+              (progn
+                (%run db "UPDATE collab_task SET state = 'open', taker = NULL, taker_host = NULL WHERE id = ?"
+                      (list id))
+                (values (%task-at db id) nil)))))
+    (when refusal
+      (error refusal))
+    task))
+
+(defmethod c:find-task ((store sql-store) id)
+  (check-type id integer)
+  (%with-db (db store)
+    (%task-at db id)))
+
+(defmethod c:list-tasks ((store sql-store) &key state asker taker)
+  (check-type state (or null (member :open :taken :done)))
+  (check-type asker %optional-name)
+  (check-type taker %optional-name)
+  (mapcar #'%task
+          (%with-db (db store)
+            (%rows db (format nil "SELECT * FROM collab_task WHERE 1 = 1~@[ AND state = ?~*~]~
+~@[ AND asker = ?~*~]~@[ AND taker = ?~*~] ORDER BY id"
+                              state asker taker)
+                   (append (when state (list (encode-keyword state)))
+                           (when asker (list asker))
+                           (when taker (list taker)))))))
