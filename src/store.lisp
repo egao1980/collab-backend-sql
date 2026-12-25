@@ -184,7 +184,7 @@ creates the tables when missing; with NIL the database must have them."
                  :posted-at (getf row :posted_at)))
 
 (defun %by-lane (records)
-  (sort records #'string< :key #'c:announcement-lane))
+  (sort records #'c:announcement<))
 
 ;;; Hosts
 
@@ -213,16 +213,17 @@ creates the tables when missing; with NIL the database must have them."
 
 ;;; Presence
 
-(defun %live-lane-row (db lane now)
-  (%row db "SELECT * FROM collab_lane WHERE lane = ? AND expires_at > ?"
-        (list lane (encode-time now))))
+(defun %live-lane-row (db lane item now)
+  (%row db "SELECT * FROM collab_lane WHERE lane = ? AND item IS ? AND expires_at > ?"
+        (list lane item (encode-time now))))
 
-(defun %live-lane-rows (db now &key host repo)
-  (%rows db (format nil "SELECT * FROM collab_lane WHERE expires_at > ?~@[ AND host = ?~*~]~@[ AND repo = ?~*~]"
-                    host repo)
+(defun %live-lane-rows (db now &key host repo lane)
+  (%rows db (format nil "SELECT * FROM collab_lane WHERE expires_at > ?~@[ AND host = ?~*~]~@[ AND repo = ?~*~]~@[ AND lane = ?~*~]"
+                    host repo lane)
          (append (list (encode-time now))
                  (when host (list host))
-                 (when repo (list repo)))))
+                 (when repo (list repo))
+                 (when lane (list lane)))))
 
 (defmethod c:announce ((store sql-store) lane host
                        &key repo path item branch pids (state :working) ttl)
@@ -239,64 +240,84 @@ creates the tables when missing; with NIL the database must have them."
          (ttl (or ttl (c:store-lease store))))
     (destructuring-bind (record holders)
         (%with-write (db store)
-          (%run db "INSERT OR REPLACE INTO collab_lane
+          ;; one row per (lane, item): replace that row only
+          (%run db "DELETE FROM collab_lane WHERE lane = ? AND item IS ?" (list lane item))
+          (%run db "INSERT INTO collab_lane
  (lane, host, repo, path, item, branch, pids, state, expires_at, ttl)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 (list lane host repo path item branch (encode-data pids)
                       (encode-keyword state) (encode-time (+ now ttl)) (encode-time ttl)))
-          (list (%announcement (%row db "SELECT * FROM collab_lane WHERE lane = ?" (list lane)))
+          (list (%announcement (%row db "SELECT * FROM collab_lane WHERE lane = ? AND item IS ?"
+                                     (list lane item)))
                 (when path
-                  (loop for row in (%live-lane-rows db now :host host)
-                        when (and (not (equal (getf row :lane) lane))
-                                  (getf row :path)
-                                  (c:same-path-p path (getf row :path)))
-                          collect (getf row :lane)))))
+                  (remove-duplicates
+                   (loop for row in (%live-lane-rows db now :host host)
+                         when (and (not (equal (getf row :lane) lane))
+                                   (getf row :path)
+                                   (c:same-path-p path (getf row :path)))
+                           collect (getf row :lane))
+                   :test #'equal))))
       (when holders
         (warn 'c:checkout-shared :announcement record
                                  :holders (sort holders #'string<)))
       record)))
 
-(defmethod c:heartbeat ((store sql-store) lane &key (state nil state-p) (pids nil pids-p))
+(defmethod c:heartbeat ((store sql-store) lane
+                        &key (item nil item-p) (state nil state-p) (pids nil pids-p))
   (check-type lane %name)
+  (check-type item %optional-name)
   (when state-p (check-type state (member :working :idle :paused)))
   (when pids-p (check-type pids %plain-list))
   (let* ((now (c:store-now store))
-         (record
+         (records
            (%with-write (db store)
-             (let ((old (%live-lane-row db lane now)))
-               (when old
-                 (%run db "UPDATE collab_lane SET expires_at = ?, state = ?, pids = ? WHERE lane = ?"
-                       (list (encode-time (+ now (getf old :ttl)))
-                             (if state-p (encode-keyword state) (getf old :state))
-                             (if pids-p (encode-data pids) (getf old :pids))
-                             lane))
-                 (%announcement (%row db "SELECT * FROM collab_lane WHERE lane = ?"
-                                      (list lane))))))))
-    (or record
+             (loop for old in (if item-p
+                                  (let ((row (%live-lane-row db lane item now)))
+                                    (and row (list row)))
+                                  (%live-lane-rows db now :lane lane))
+                   for key = (list lane (getf old :item))
+                   do (%run db "UPDATE collab_lane SET expires_at = ?, state = ?, pids = ?
+ WHERE lane = ? AND item IS ?"
+                            (append (list (encode-time (+ now (getf old :ttl)))
+                                          (if state-p (encode-keyword state) (getf old :state))
+                                          (if pids-p (encode-data pids) (getf old :pids)))
+                                    key))
+                   collect (%announcement
+                            (%row db "SELECT * FROM collab_lane WHERE lane = ? AND item IS ?" key))))))
+    (or (%by-lane records)
         (error 'c:lane-not-found :lane lane))))
 
-(defmethod c:release-lane ((store sql-store) lane)
+(defmethod c:release-lane ((store sql-store) lane &key (item nil item-p))
   (check-type lane %name)
+  (check-type item %optional-name)
   (let ((now (c:store-now store)))
     (%with-write (db store)
-      (let ((live (%live-lane-row db lane now)))
-        (%run db "DELETE FROM collab_lane WHERE lane = ?" (list lane))
-        (%run db "DELETE FROM collab_reservation WHERE lane = ?" (list lane))
+      (let ((live (if item-p
+                      (%live-lane-row db lane item now)
+                      (%live-lane-rows db now :lane lane))))
+        (if item-p
+            (%run db "DELETE FROM collab_lane WHERE lane = ? AND item IS ?" (list lane item))
+            (%run db "DELETE FROM collab_lane WHERE lane = ?" (list lane)))
+        ;; the reservations go with the lane's last record
+        (unless (%live-lane-rows db now :lane lane)
+          (%run db "DELETE FROM collab_reservation WHERE lane = ?" (list lane)))
         (and live t)))))
 
-(defmethod c:find-announcement ((store sql-store) lane)
+(defmethod c:find-announcement ((store sql-store) lane &key item)
   (check-type lane %name)
+  (check-type item %optional-name)
   (let* ((now (c:store-now store))
-         (row (%with-db (db store) (%live-lane-row db lane now))))
+         (row (%with-db (db store) (%live-lane-row db lane item now))))
     (and row (%announcement row))))
 
-(defmethod c:list-announcements ((store sql-store) &key host repo)
+(defmethod c:list-announcements ((store sql-store) &key host repo lane)
   (check-type host %optional-name)
   (check-type repo %optional-name)
+  (check-type lane %optional-name)
   (let ((now (c:store-now store)))
     (%by-lane (mapcar #'%announcement
                       (%with-db (db store)
-                        (%live-lane-rows db now :host host :repo repo))))))
+                        (%live-lane-rows db now :host host :repo repo :lane lane))))))
 
 (defmethod c:who ((store sql-store) &key host pid path repo)
   (check-type host %optional-name)
