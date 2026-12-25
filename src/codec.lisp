@@ -7,14 +7,24 @@
 ;;; NIL is stored as SQL NULL. Times are SQL numbers: an integer stays
 ;;; exact, any other real is stored as a double float.
 
+(defun %character-strings (value)
+  "VALUE with every string a (VECTOR CHARACTER). A BASE-STRING prints readably
+as #.(COERCE …), which DECODE-DATA's safe reader refuses."
+  (typecase value
+    (cons (cons (%character-strings (car value)) (%character-strings (cdr value))))
+    (string (if (typep value '(array character (*)))
+                value
+                (coerce value '(simple-array character (*)))))
+    (t value)))
+
 (defun encode-data (value)
   "→ the column text of plain data VALUE, or NIL (SQL NULL) for NIL."
   (and value
        (with-standard-io-syntax
-         (let ((*package* (find-package '#:collab-backend-sql))
-               (*print-readably* t)
-               (*print-pretty* nil))
-           (prin1-to-string value)))))
+           (let ((*package* (find-package '#:collab-backend-sql))
+                 (*print-readably* t)
+                 (*print-pretty* nil))
+             (prin1-to-string (%character-strings value))))))
 
 (defun %read-keyword (name keywordp)
   (if keywordp
