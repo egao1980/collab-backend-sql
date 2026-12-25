@@ -416,6 +416,19 @@ version after it. → the reservation, or NIL and the refusal condition."
                t)
               (t nil))))))
 
+(defmethod c:delete-reservation ((store sql-store) repo version)
+  (check-type repo %name)
+  (check-type version c:version-string)
+  (let ((now (c:store-now store)))
+    (%with-write (db store)
+      (let ((r (%row db "SELECT expires_at FROM collab_reservation WHERE repo = ? AND version = ?"
+                     (list repo version))))
+        (when r
+          (%run db "DELETE FROM collab_reservation WHERE repo = ? AND version = ?"
+                (list repo version))
+          ;; an expired one counts as gone already
+          (< now (getf r :expires_at)))))))
+
 (defun %reservation< (a b)
   (let ((ra (c:reservation-repo a))
         (rb (c:reservation-repo b)))
@@ -435,18 +448,30 @@ version after it. → the reservation, or NIL and the refusal condition."
 
 ;;; Board
 
+(defun %last-id (db counter)
+  "→ the last number COUNTER handed out, 0 for none."
+  (getf (%row db "SELECT value FROM collab_counter WHERE name = ?" (list counter))
+        :value))
+
+(defun %next-id (db counter)
+  "In a write transaction: → the next number of COUNTER (\"message\" or
+\"task\"). Numbers are never handed out twice, deleted rows or not."
+  (%run db "UPDATE collab_counter SET value = value + 1 WHERE name = ?" (list counter))
+  (%last-id db counter))
+
 (defun %post (db now topic kind text author host data)
   "In a write transaction: append a message. → the message."
-  (let ((cursor (1+ (getf (%row db "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM collab_message")
-                          :cursor))))
+  (let ((cursor (%next-id db "message")))
     (%run db "INSERT INTO collab_message (cursor, time, topic, kind, text, author, host, data)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
           (list cursor (encode-time now) (encode-data topic) (encode-keyword kind)
                 text author host (encode-data data)))
-    (%message (%row db "SELECT * FROM collab_message WHERE cursor = ?" (list cursor)))))
+    (%message-at db cursor)))
 
 (defun %message-at (db cursor)
-  (%message (%row db "SELECT * FROM collab_message WHERE cursor = ?" (list cursor))))
+  "→ the message at CURSOR, or NIL when it was deleted."
+  (let ((row (%row db "SELECT * FROM collab_message WHERE cursor = ?" (list cursor))))
+    (and row (%message row))))
 
 (defmethod c:mark-published ((store sql-store) repo version &key lane host)
   (check-type repo %name)
@@ -551,9 +576,15 @@ AFTER."
                                  :timeout (min left (sql-store-poll-interval store))))))))))
 
 (defmethod c:board-cursor ((store sql-store))
-  (getf (%with-db (db store)
-          (%row db "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM collab_message"))
-        :cursor))
+  (%with-db (db store)
+    (%last-id db "message")))
+
+(defmethod c:delete-message ((store sql-store) cursor)
+  (check-type cursor (integer 1))
+  (%with-write (db store)
+    (when (%row db "SELECT cursor FROM collab_message WHERE cursor = ?" (list cursor))
+      (%run db "DELETE FROM collab_message WHERE cursor = ?" (list cursor))
+      t)))
 
 ;;; Work queue
 
@@ -570,7 +601,7 @@ AFTER."
   (check-type data %plain-data)
   (let ((now (c:store-now store)))
     (%with-write (db store)
-      (let ((id (1+ (getf (%row db "SELECT COALESCE(MAX(id), 0) AS id FROM collab_task") :id))))
+      (let ((id (%next-id db "task")))
         (%run db "INSERT INTO collab_task (id, what, asker, asker_host, item, needs, data, state, posted_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)"
               (list id what asker host item (encode-data needs) (encode-data data)
@@ -671,6 +702,13 @@ OFFERS. → the task or NIL."
     (when refusal
       (error refusal))
     task))
+
+(defmethod c:delete-task ((store sql-store) id)
+  (check-type id (integer 1))
+  (%with-write (db store)
+    (when (%row db "SELECT id FROM collab_task WHERE id = ?" (list id))
+      (%run db "DELETE FROM collab_task WHERE id = ?" (list id))
+      t)))
 
 (defmethod c:find-task ((store sql-store) id)
   (check-type id integer)

@@ -1,6 +1,6 @@
 (in-package #:collab-backend-sql)
 
-;;; Schema, version 2. Plain tables, one per record kind. collab_schema
+;;; Schema, version 3. Plain tables, one per record kind. collab_schema
 ;;; holds the version: ENSURE-SCHEMA runs the steps of +MIGRATIONS+ above the
 ;;; recorded version and records the new one, so it is safe to run on every
 ;;; open. A later version adds its steps to +MIGRATIONS+.
@@ -18,11 +18,13 @@
 ;;; collab_task         id → what, asker, asker_host, item, needs, data,
 ;;;                     state, taker, taker_host, outcome, log, ref,
 ;;;                     posted_at
+;;; collab_counter      name ('message', 'task') → the last cursor or id
+;;;                     handed out, kept when rows are deleted (version 3)
 ;;;
 ;;; Rows are never read for anything but their values: no column holds
 ;;; code, and no op acts on a message's or a task's text or data.
 
-(defconstant +schema-version+ 2
+(defconstant +schema-version+ 3
   "The collab schema version this store writes.")
 
 (defparameter +migrations+
@@ -110,7 +112,18 @@
      "DROP TABLE collab_lane"
      "ALTER TABLE collab_lane_2 RENAME TO collab_lane"
      "CREATE INDEX IF NOT EXISTS collab_lane_host_idx ON collab_lane (host)"
-     "CREATE INDEX IF NOT EXISTS collab_lane_lane_idx ON collab_lane (lane, item)"))
+     "CREATE INDEX IF NOT EXISTS collab_lane_lane_idx ON collab_lane (lane, item)")
+    (3
+     ;; deletes by id (collab-protocol 0.4.0): cursors and task ids are never
+     ;; reused, so the last one handed out is kept apart from the rows
+     "CREATE TABLE collab_counter (
+  name TEXT NOT NULL PRIMARY KEY,
+  value INTEGER NOT NULL
+)"
+     "INSERT INTO collab_counter (name, value)
+ SELECT 'message', COALESCE(MAX(cursor), 0) FROM collab_message"
+     "INSERT INTO collab_counter (name, value)
+ SELECT 'task', COALESCE(MAX(id), 0) FROM collab_task"))
   "(VERSION statement…) in order: the statements that bring a database from
 the version before to VERSION.")
 
