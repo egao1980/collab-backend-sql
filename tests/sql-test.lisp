@@ -37,6 +37,20 @@
       (ok (= 3 (c:message-cursor (c:post-message b :everyone :notice "next"))))
       (ok (= 2 (c:task-id (c:post-task b "Another." "fix-1")))))))
 
+(deftest base-strings-in-stored-data-read-back-as-strings
+  ;; JSON decoders hand out BASE-STRINGs; SBCL prints one readably as #.(COERCE ...).
+  (let ((b (coerce "windows" 'base-string)))
+    (with-file (file)
+      (s:with-sql-store (a :database-name file :clock (clock-at 1000) :lease 600)
+        (c:register-host a "win" :offers (list :os b))
+        (c:post-task a "Run the suite." "fix-1" :needs (list :os b :tags (list b "x")))
+        (c:post-message a :everyone :notice "n" :data (list :s b)))
+      (s:with-sql-store (r :database-name file :clock (clock-at 1001) :lease 600)
+        (ok (equal '(:os "windows") (c:host-offers (c:find-host r "win"))))
+        (ok (equal '(:os "windows" :tags ("windows" "x")) (c:task-needs (c:find-task r 1))))
+        (ok (equal '(:s "windows") (c:message-data (first (c:read-messages r)))))
+        (ok (equal "win-1" (c:task-taker (c:take-task r "win-1" :offers (list :os b :tags (list b "x"))))))))))
+
 (deftest two-store-objects-on-one-file-see-each-others-writes
   (with-file (file)
     (s:with-sql-store (a :database-name file)

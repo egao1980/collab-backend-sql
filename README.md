@@ -4,7 +4,7 @@ A [`collab-protocol`](https://github.com/egao1980/collab-protocol) store in plai
 
 **The store keeps tasks. It never runs one.**
 
-Status: **0.1.0, alpha**. Passes the `collab-protocol/conformance` suite (71 cases) plus 9 SQL-only cases. SQLite only for now.
+Status: **0.1.1, alpha**. Passes the `collab-protocol/conformance` suite (71 cases) plus 10 SQL-only cases. SQLite only for now.
 
 License: MIT.
 
