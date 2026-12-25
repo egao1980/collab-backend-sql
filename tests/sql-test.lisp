@@ -69,6 +69,21 @@
         (ok (signals (c:announce b "lane-b" "mac" :path "/w/r/") 'c:checkout-shared))
         (ok (equal '("lane-a" "lane-b") (mapcar #'c:announcement-lane (c:who a :path "/w/r/src"))))))))
 
+(deftest deleted-ids-are-not-reused-after-reopening-the-file
+  (with-file (file)
+    (s:with-sql-store (a :database-name file)
+      (c:post-message a :everyone :notice "one")
+      (c:post-message a :everyone :notice "two")
+      (c:post-task a "one" "asker")
+      (ok (c:delete-message a 2))
+      (ok (c:delete-task a 1)))
+    (s:with-sql-store (b :database-name file)
+      (ok (= 2 (c:board-cursor b)))
+      (ok (null (c:delete-message b 2)) "already gone")
+      (ok (= 3 (c:message-cursor (c:post-message b :everyone :notice "three"))))
+      (ok (= 2 (c:task-id (c:post-task b "two" "asker"))))
+      (ok (equal '("one" "three") (texts (c:read-messages b)))))))
+
 (deftest wait-messages-wakes-for-a-post-through-another-store-object
   (with-file (file)
     (s:with-sql-store (a :database-name file :poll-interval 1/10)
@@ -104,8 +119,8 @@
       (ok (null (s:schema-version db)))
       (ok (= s:+schema-version+ (s:ensure-schema db)))
       (ok (= s:+schema-version+ (s:ensure-schema db)))
-      (ok (= 2 s:+schema-version+))
-      (ok (= 2 (s:schema-version db))))
+      (ok (= 3 s:+schema-version+))
+      (ok (= 3 (s:schema-version db))))
     (s:with-sql-store (a :database-name file)
       (c:post-message a :everyone :notice "kept"))
     (s:with-sql-store (b :database-name file)
@@ -121,7 +136,7 @@
         (ok (typep e 's:schema-version-mismatch))
         (ok (typep e 'c:collab-error))
         (ok (= 99 (s:schema-version-mismatch-found e)))
-        (ok (= 2 (s:schema-version-mismatch-supported e))))
+        (ok (= 3 (s:schema-version-mismatch-supported e))))
       (ok (= 99 (s:schema-version db))))
     (ok (signals (s:make-sql-store :database-name file) 's:schema-version-mismatch))))
 
@@ -144,7 +159,30 @@
       (ok (equal '("i1" "i2") (mapcar #'c:announcement-item (c:list-announcements a :lane "old")))
           "a second item no longer replaces the first"))
     (sql-protocol:with-connection (db :driver :sqlite3 :database-name file)
-      (ok (= 2 (s:schema-version db))))))
+      (ok (= 3 (s:schema-version db))))))
+
+(deftest a-version-2-file-keeps-its-cursors-and-task-ids
+  (with-file (file)
+    ;; a file as collab-backend-sql 0.2 left it: schema 2, no counters
+    (sql-protocol:with-connection (db :driver :sqlite3 :database-name file)
+      (sql-protocol:execute db s::+schema-table-ddl+)
+      (dolist (step (remove 3 s::+migrations+ :key #'first))
+        (dolist (statement (rest step))
+          (sql-protocol:execute db statement)))
+      (sql-protocol:execute db "INSERT INTO collab_schema (name, version) VALUES ('collab', 2)")
+      (sql-protocol:execute db "INSERT INTO collab_message (cursor, time, topic, kind, text)
+ VALUES (7, 1000, ':EVERYONE', 'notice', 'old')")
+      (sql-protocol:execute db "INSERT INTO collab_task (id, what, asker, state, posted_at)
+ VALUES (4, 'old', 'a', 'open', 1000)"))
+    (s:with-sql-store (a :database-name file)
+      (ok (= 7 (c:board-cursor a)))
+      (ok (c:delete-message a 7))
+      (ok (c:delete-task a 4))
+      (ok (= 7 (c:board-cursor a)) "the cursor stays after the delete")
+      (ok (= 8 (c:message-cursor (c:post-message a :everyone :notice "new"))))
+      (ok (= 5 (c:task-id (c:post-task a "new" "a")))))
+    (sql-protocol:with-connection (db :driver :sqlite3 :database-name file)
+      (ok (= 3 (s:schema-version db))))))
 
 (deftest without-ensure-schema-the-tables-must-exist
   (with-file (file)

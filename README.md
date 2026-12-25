@@ -4,7 +4,7 @@ A [`collab-protocol`](https://github.com/egao1980/collab-protocol) store in plai
 
 **The store keeps tasks. It never runs one.**
 
-Status: **0.2.0, alpha**. On `collab-protocol` 0.3.0: passes its conformance suite plus 11 SQL-only cases (88 in all). SQLite only for now.
+Status: **0.3.0, alpha**. On `collab-protocol` 0.4.0: passes its conformance suite plus 13 SQL-only cases (102 in all). SQLite only for now.
 
 License: MIT.
 
@@ -33,12 +33,14 @@ Every op is the protocol's: see the collab-protocol README for what each one doe
   - `ensure-schema` (default T): create the tables when they are missing. With NIL the database must have them already.
 - `(close-store store)`, `(with-sql-store (var &rest args) &body body)`.
 - `(sql-store-connection store)`, `(sql-store-poll-interval store)`.
-- `(ensure-schema connection)` → the version. `(schema-version connection)` → the version in the database or NIL. `+schema-version+` = 2.
+- `(ensure-schema connection)` → the version. `(schema-version connection)` → the version in the database or NIL. `+schema-version+` = 3.
 
 ## How it stores
 
-- One table per record kind (`collab_host`, `collab_lane`, `collab_reservation`, `collab_published`, `collab_message`, `collab_task`), and `collab_schema` with the version. `ensure-schema` is idempotent: run it on every open, from any number of connections. It brings an older file up to date in one transaction.
+- One table per record kind (`collab_host`, `collab_lane`, `collab_reservation`, `collab_published`, `collab_message`, `collab_task`), `collab_counter` with the last cursor and task id handed out, and `collab_schema` with the version. `ensure-schema` is idempotent: run it on every open, from any number of connections. It brings an older file up to date in one transaction.
 - Schema 2 (0.2.0): `collab_lane` has one row per (lane, item), as collab-protocol 0.3.0 wants; a schema 1 file keeps its rows. A 0.1 store refuses a schema 2 file (`schema-version-mismatch`).
+- Schema 3 (0.3.0): `collab_counter`, seeded from the highest cursor and task id, so `delete-message` and `delete-task` never free a number for reuse. A 0.2 store refuses a schema 3 file.
+- `delete-message`, `delete-task` and `delete-reservation` (collab-protocol 0.4.0) each check and delete in one transaction.
 - Every op that writes runs in one transaction begun IMMEDIATE, so read-check-write ops such as `take-task` and `reserve-version` are atomic against every other connection on the file. Conditions are signalled after the commit.
 - Plain data (offers, pids, needs, data, topics) is stored as S-expression text and read back with `sexp-protocol`'s safe reader: nothing is evaluated, and only keywords are read as symbols.
 - Times are SQL numbers: integers stay exact, other reals come back as double floats.

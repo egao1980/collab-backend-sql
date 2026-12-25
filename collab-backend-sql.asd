@@ -1,9 +1,9 @@
 (defsystem "collab-backend-sql"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "collab-protocol store on sql-protocol: presence, reservations, board and work queue in SQL tables"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "collab-protocol" "0.3.0")
+  :depends-on ((:version "collab-protocol" "0.4.0")
                (:version "sql-protocol" "0.7.0")
                (:version "sql-backend-sqlite3" "0.2.4")
                (:version "concurrency-protocol" "0.2.0")
