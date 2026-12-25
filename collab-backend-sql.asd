@@ -20,12 +20,16 @@
 
 (defsystem "collab-backend-sql/tests"
   :depends-on ("collab-backend-sql" "collab-protocol/conformance"
+               (:version "sql-backend-postgres" "0.3.0")
+               (:version "sql-backend-mysql" "0.3.0")
                (:version "concurrency-protocol" "0.2.0") (:version "rove" "0.15.1"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "support")
-               (:file "sql-test"))
+               (:file "servers")
+               (:file "sql-test")
+               (:file "server-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :collab-backend-sql/tests :run-suites c)
                       (error "Tests failed: ~A" (component-name c)))))

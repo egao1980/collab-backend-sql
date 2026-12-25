@@ -31,14 +31,20 @@
     store))
 
 (defun run-suites (system)
-  "Run the collab-protocol conformance suite on SQL-STORE, then the cases
-of SYSTEM. → true when all pass."
+  "Run the collab-protocol conformance suite on SQL-STORE over SQLite, then
+the cases of SYSTEM, then the conformance suite once per server named in
+the environment (see servers.lisp). → true when all pass."
   (let ((*random-state* (make-random-state t)))
     (unwind-protect
-         (conformance:run-conformance #'factory :systems (list system))
+         (let ((results
+                 (cons (conformance:run-conformance #'factory :systems (list system))
+                       (loop for server in (servers)
+                             collect (conformance:run-conformance (server-factory server))))))
+           (every #'identity results))
       (mapc #'s:close-store *stores*)
       (setf *stores* '())
-      (remove-files))))
+      (remove-files)
+      (remove-namespaces))))
 
 (defmacro with-file ((var) &body body)
   "BODY with VAR bound to a new database file name."

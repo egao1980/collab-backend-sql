@@ -58,3 +58,42 @@ Every op is the protocol's: see the collab-protocol README for what each one doe
 ```bash
 cl-repo test collab-backend-sql
 ```
+
+Server cases and a conformance run per server need a live database, named by an environment variable whose value is the `sql-protocol:connect` arguments as a plist. Without it those cases skip.
+
+```bash
+COLLAB_SQL_TEST_POSTGRES='(:host "localhost" :port 5432 :database-name "collab" :username "collab")' \
+COLLAB_SQL_TEST_MYSQL='(:host "127.0.0.1" :port 3306 :database-name "collab" :username "collab" :password "…")' \
+  cl-repo test collab-backend-sql
+```
+
+Each store in the tests gets a new schema (Postgres) or database (MySQL), dropped at the end.
+
+## Server brief (#3)
+
+PostgreSQL and MySQL under the same `sql-store`, with the same behaviour as SQLite. `tests/server-test.lisp` (8 cases) plus a conformance run per configured server is the spec.
+
+### API
+
+- `(make-sql-store :connection c …)`: C is an open `sql-protocol` connection with driver `:sqlite3`, `:postgres` or `:mysql`; the caller keeps it. Any other driver: `sql-store-error`.
+- `:database-name` stays the SQLite file shorthand. `busy-timeout` applies to SQLite only.
+- `ensure-schema`, `schema-version`, `+schema-version+` take a connection of any of the three drivers.
+
+### Behaviour
+
+- The store works in the connection's current namespace: the Postgres `search_path` schema, the MySQL database. Its tables are made there; `schema-version` looks only there (another schema on the same server is a separate store).
+- Same table and column names and the same schema version number in every dialect; only the DDL types differ.
+- Every write op is one transaction, serialized against every other connection writing the same tables, as SQLite's IMMEDIATE transaction does now: `take-task`, `reserve-version`, posts and deletes stay atomic read-check-writes. Conditions are signalled after the commit.
+- Cursors and task ids are never reused (`collab_counter`), on every dialect.
+- Times: integers come back exact, other reals as double floats. Plain data stays S-expression text read with the safe reader.
+- `wait-messages` polls (`poll-interval`) as for SQLite.
+
+### Decisions (locked)
+
+- One `sql-store` class for all three drivers; the dialect follows `sql-protocol:connection-driver`. No subclass per dialect in the API.
+- The caller opens the server connection; no connect arguments on `make-sql-store`.
+- No runtime dependency on `sql-backend-postgres` or `sql-backend-mysql`: the caller loads its driver. The test system loads both.
+- Writers are serialized by a lock taken at the start of each write transaction (suggested: `SELECT … FOR UPDATE` on the `collab_schema` row); no SERIALIZABLE-with-retry loops. Upserts may be a delete then insert inside that transaction.
+- No `LISTEN/NOTIFY`: polling stays; a follow-up issue if wanted.
+- No schema version bump for this: version 3 on every dialect.
+- Slices: PostgreSQL first (verifiable on the coordinator's machine); MySQL when a MySQL server is available. Minor bump (0.4.0) when shipped.
