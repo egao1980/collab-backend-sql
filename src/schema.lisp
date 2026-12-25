@@ -1,0 +1,141 @@
+(in-package #:collab-backend-sql)
+
+;;; Schema, version 1. Plain tables, one per record kind. collab_schema
+;;; holds the version: ENSURE-SCHEMA creates what is missing (CREATE … IF
+;;; NOT EXISTS) and records the version once, so it is safe to run on every
+;;; open. A later version adds its steps to +MIGRATIONS+.
+;;;
+;;; Tables
+;;; ------
+;;; collab_host         id → os, arch, offers (data), last_seen
+;;; collab_lane         lane → host, repo, path, item, branch, pids (data),
+;;;                     state, expires_at, ttl
+;;; collab_reservation  (repo, version) → lane, expires_at
+;;; collab_published    (repo, version) → cursor of the board message
+;;; collab_message      cursor → time, topic (data), kind, text, author,
+;;;                     host, data
+;;; collab_task         id → what, asker, asker_host, item, needs, data,
+;;;                     state, taker, taker_host, outcome, log, ref,
+;;;                     posted_at
+;;;
+;;; Rows are never read for anything but their values: no column holds
+;;; code, and no op acts on a message's or a task's text or data.
+
+(defconstant +schema-version+ 1
+  "The collab schema version this store writes.")
+
+(defparameter +migrations+
+  '((1
+     "CREATE TABLE IF NOT EXISTS collab_host (
+  id TEXT NOT NULL PRIMARY KEY,
+  os TEXT,
+  arch TEXT,
+  offers TEXT,
+  last_seen NUMERIC NOT NULL
+)"
+     "CREATE TABLE IF NOT EXISTS collab_lane (
+  lane TEXT NOT NULL PRIMARY KEY,
+  host TEXT NOT NULL,
+  repo TEXT,
+  path TEXT,
+  item TEXT,
+  branch TEXT,
+  pids TEXT,
+  state TEXT NOT NULL,
+  expires_at NUMERIC NOT NULL,
+  ttl NUMERIC NOT NULL
+)"
+     "CREATE INDEX IF NOT EXISTS collab_lane_host_idx ON collab_lane (host)"
+     "CREATE TABLE IF NOT EXISTS collab_reservation (
+  repo TEXT NOT NULL,
+  version TEXT NOT NULL,
+  lane TEXT NOT NULL,
+  expires_at NUMERIC NOT NULL,
+  PRIMARY KEY (repo, version)
+)"
+     "CREATE INDEX IF NOT EXISTS collab_reservation_lane_idx ON collab_reservation (lane)"
+     "CREATE TABLE IF NOT EXISTS collab_published (
+  repo TEXT NOT NULL,
+  version TEXT NOT NULL,
+  cursor INTEGER NOT NULL,
+  PRIMARY KEY (repo, version)
+)"
+     "CREATE TABLE IF NOT EXISTS collab_message (
+  cursor INTEGER NOT NULL PRIMARY KEY,
+  time NUMERIC NOT NULL,
+  topic TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  author TEXT,
+  host TEXT,
+  data TEXT
+)"
+     "CREATE INDEX IF NOT EXISTS collab_message_topic_idx ON collab_message (topic, cursor)"
+     "CREATE TABLE IF NOT EXISTS collab_task (
+  id INTEGER NOT NULL PRIMARY KEY,
+  what TEXT NOT NULL,
+  asker TEXT NOT NULL,
+  asker_host TEXT,
+  item TEXT,
+  needs TEXT,
+  data TEXT,
+  state TEXT NOT NULL,
+  taker TEXT,
+  taker_host TEXT,
+  outcome TEXT,
+  log TEXT,
+  ref TEXT,
+  posted_at NUMERIC NOT NULL
+)"
+     "CREATE INDEX IF NOT EXISTS collab_task_state_idx ON collab_task (state, id)"))
+  "(VERSION statement…) in order: the statements that bring a database from
+the version before to VERSION.")
+
+(defparameter +schema-table-ddl+
+  "CREATE TABLE IF NOT EXISTS collab_schema (
+  name TEXT NOT NULL PRIMARY KEY,
+  version INTEGER NOT NULL
+)")
+
+(defun %recorded-version (connection)
+  "→ the version in collab_schema, or NIL when none is recorded."
+  (getf (%row connection "SELECT version FROM collab_schema WHERE name = 'collab'")
+        :version))
+
+(defun %schema-table-p (connection)
+  (and (%row connection
+             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'collab_schema'")
+       t))
+
+(defun schema-version (connection)
+  "→ the collab schema version of the database on CONNECTION (a
+SQL-PROTOCOL connection), or NIL when it has none yet."
+  (and (%schema-table-p connection)
+       (%recorded-version connection)))
+
+(defun ensure-schema (connection)
+  "Bring the database on CONNECTION (a SQL-PROTOCOL connection) to
++SCHEMA-VERSION+: create the tables that are missing and record the
+version. Safe to run again, from any number of connections. A database
+with a newer version signals SCHEMA-VERSION-MISMATCH and is left as it
+is. → the version."
+  (let ((found
+          (sql:with-transaction (connection :mode :immediate)
+            (%run connection +schema-table-ddl+)
+            (let ((found (or (%recorded-version connection) 0)))
+              (when (< found +schema-version+)
+                (loop for (version . statements) in +migrations+
+                      when (> version found)
+                        do (dolist (statement statements)
+                             (%run connection statement)))
+                (if (zerop found)
+                    (%run connection
+                          "INSERT INTO collab_schema (name, version) VALUES ('collab', ?)"
+                          (list +schema-version+))
+                    (%run connection
+                          "UPDATE collab_schema SET version = ? WHERE name = 'collab'"
+                          (list +schema-version+))))
+              found))))
+    (when (> found +schema-version+)
+      (error 'schema-version-mismatch :found found :supported +schema-version+))
+    +schema-version+))
