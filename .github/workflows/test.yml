@@ -1,0 +1,21 @@
+name: test
+
+# On demand only for now: run by hand (gh workflow run test.yml).
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  test-impl:
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [ccl-bin, abcl-bin]
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: ${{ matrix.lisp }}
