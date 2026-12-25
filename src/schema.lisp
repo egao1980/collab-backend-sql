@@ -1,15 +1,16 @@
 (in-package #:collab-backend-sql)
 
-;;; Schema, version 1. Plain tables, one per record kind. collab_schema
-;;; holds the version: ENSURE-SCHEMA creates what is missing (CREATE … IF
-;;; NOT EXISTS) and records the version once, so it is safe to run on every
+;;; Schema, version 2. Plain tables, one per record kind. collab_schema
+;;; holds the version: ENSURE-SCHEMA runs the steps of +MIGRATIONS+ above the
+;;; recorded version and records the new one, so it is safe to run on every
 ;;; open. A later version adds its steps to +MIGRATIONS+.
 ;;;
 ;;; Tables
 ;;; ------
 ;;; collab_host         id → os, arch, offers (data), last_seen
-;;; collab_lane         lane → host, repo, path, item, branch, pids (data),
-;;;                     state, expires_at, ttl
+;;; collab_lane         (lane, item) → host, repo, path, branch, pids (data),
+;;;                     state, expires_at, ttl; item NULL is a key of its own
+;;;                     (version 2; version 1 was keyed by lane)
 ;;; collab_reservation  (repo, version) → lane, expires_at
 ;;; collab_published    (repo, version) → cursor of the board message
 ;;; collab_message      cursor → time, topic (data), kind, text, author,
@@ -21,7 +22,7 @@
 ;;; Rows are never read for anything but their values: no column holds
 ;;; code, and no op acts on a message's or a task's text or data.
 
-(defconstant +schema-version+ 1
+(defconstant +schema-version+ 2
   "The collab schema version this store writes.")
 
 (defparameter +migrations+
@@ -87,7 +88,29 @@
   ref TEXT,
   posted_at NUMERIC NOT NULL
 )"
-     "CREATE INDEX IF NOT EXISTS collab_task_state_idx ON collab_task (state, id)"))
+     "CREATE INDEX IF NOT EXISTS collab_task_state_idx ON collab_task (state, id)")
+    (2
+     ;; announcements per (lane, item): collab-protocol 0.3.0. NIL is an item of
+     ;; its own, so the key is kept by the writers (delete, then insert, in one
+     ;; transaction), not by a unique index
+     "CREATE TABLE collab_lane_2 (
+  lane TEXT NOT NULL,
+  host TEXT NOT NULL,
+  repo TEXT,
+  path TEXT,
+  item TEXT,
+  branch TEXT,
+  pids TEXT,
+  state TEXT NOT NULL,
+  expires_at NUMERIC NOT NULL,
+  ttl NUMERIC NOT NULL
+)"
+     "INSERT INTO collab_lane_2 (lane, host, repo, path, item, branch, pids, state, expires_at, ttl)
+ SELECT lane, host, repo, path, item, branch, pids, state, expires_at, ttl FROM collab_lane"
+     "DROP TABLE collab_lane"
+     "ALTER TABLE collab_lane_2 RENAME TO collab_lane"
+     "CREATE INDEX IF NOT EXISTS collab_lane_host_idx ON collab_lane (host)"
+     "CREATE INDEX IF NOT EXISTS collab_lane_lane_idx ON collab_lane (lane, item)"))
   "(VERSION statement…) in order: the statements that bring a database from
 the version before to VERSION.")
 
