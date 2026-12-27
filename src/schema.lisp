@@ -24,7 +24,7 @@
 ;;; Rows are never read for anything but their values: no column holds
 ;;; code, and no op acts on a message's or a task's text or data.
 
-(defconstant +schema-version+ 3
+(defconstant +schema-version+ 4
   "The collab schema version this store writes.")
 
 (defparameter +migrations+
@@ -123,7 +123,32 @@
      "INSERT INTO collab_counter (name, value)
  SELECT 'message', COALESCE(MAX(cursor), 0) FROM collab_message"
      "INSERT INTO collab_counter (name, value)
- SELECT 'task', COALESCE(MAX(id), 0) FROM collab_task"))
+ SELECT 'task', COALESCE(MAX(id), 0) FROM collab_task")
+    (4
+     ;; the inbox (collab-protocol 0.5.0): replies, keys, expiry, what each reader has read
+     "ALTER TABLE collab_message ADD COLUMN reply_to INTEGER"
+     "ALTER TABLE collab_message ADD COLUMN msg_key TEXT"
+     "ALTER TABLE collab_message ADD COLUMN expires_at NUMERIC"
+     "ALTER TABLE collab_message ADD COLUMN answered_by INTEGER"
+     "ALTER TABLE collab_message ADD COLUMN replaced_by INTEGER"
+     "CREATE INDEX collab_message_key_idx ON collab_message (topic, msg_key)"
+     "CREATE INDEX collab_published_cursor_idx ON collab_published (cursor)"
+     "CREATE TABLE collab_reader (
+  lane TEXT NOT NULL,
+  host TEXT NOT NULL,
+  time NUMERIC NOT NULL,
+  seen INTEGER NOT NULL,
+  releases INTEGER NOT NULL,
+  PRIMARY KEY (lane, host)
+)"
+     "CREATE TABLE collab_reading (
+  cursor INTEGER NOT NULL,
+  lane TEXT NOT NULL,
+  host TEXT NOT NULL,
+  time NUMERIC NOT NULL,
+  PRIMARY KEY (cursor, lane, host)
+)"
+     "CREATE INDEX collab_reading_reader_idx ON collab_reading (lane, host)"))
   "(VERSION statement…) in order: the statements that bring a database from
 the version before to VERSION.")
 
