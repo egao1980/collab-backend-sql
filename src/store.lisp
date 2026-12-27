@@ -128,6 +128,10 @@ creates the tables when missing; with NIL the database must have them."
 (deftype %name () 'string)
 (deftype %optional-name () '(or null string))
 (deftype %ttl () '(or null (real 0)))
+
+(defun %name-list-p (x)
+  (and (listp x) (every #'stringp x)))
+(deftype %name-list () '(satisfies %name-list-p))
 (deftype %plain-data () '(satisfies c:plain-data-p))
 (deftype %plain-list () '(and list (satisfies c:plain-data-p)))
 
@@ -141,7 +145,7 @@ creates the tables when missing; with NIL the database must have them."
 (defparameter +lane-states+ '(:working :idle :paused))
 (defparameter +task-states+ '(:open :taken :done))
 (defparameter +outcomes+ '(:pass :fail))
-(defparameter +kinds+ '(:notice :question :warning))
+(defparameter +kinds+ '(:notice :question :answer :warning))
 
 ;;; Rows to records
 
@@ -169,7 +173,10 @@ creates the tables when missing; with NIL the database must have them."
                  :topic (decode-data (getf row :topic))
                  :kind (decode-keyword (getf row :kind) +kinds+)
                  :text (getf row :text) :author (getf row :author) :host (getf row :host)
-                 :data (decode-data (getf row :data))))
+                 :data (decode-data (getf row :data))
+                 :reply-to (getf row :reply_to) :key (getf row :msg_key)
+                 :expires-at (getf row :expires_at)
+                 :answered-by (getf row :answered_by) :replaced-by (getf row :replaced_by)))
 
 (defun %task (row)
   (make-instance 'c:task
@@ -459,13 +466,21 @@ version after it. → the reservation, or NIL and the refusal condition."
   (%run db "UPDATE collab_counter SET value = value + 1 WHERE name = ?" (list counter))
   (%last-id db counter))
 
-(defun %post (db now topic kind text author host data)
+(defun %post (db now topic kind text author host data &key reply-to key ttl)
   "In a write transaction: append a message. → the message."
-  (let ((cursor (%next-id db "message")))
-    (%run db "INSERT INTO collab_message (cursor, time, topic, kind, text, author, host, data)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-          (list cursor (encode-time now) (encode-data topic) (encode-keyword kind)
-                text author host (encode-data data)))
+  (let ((cursor (%next-id db "message"))
+        (topic (encode-data topic)))
+    (when key
+      (%run db "UPDATE collab_message SET replaced_by = ? WHERE topic = ? AND msg_key = ? AND replaced_by IS NULL"
+            (list cursor topic key)))
+    (when (eq kind :answer)
+      (%run db "UPDATE collab_message SET answered_by = ? WHERE cursor = ? AND kind = 'question' AND answered_by IS NULL"
+            (list cursor reply-to)))
+    (%run db "INSERT INTO collab_message (cursor, time, topic, kind, text, author, host, data, reply_to, msg_key, expires_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          (list cursor (encode-time now) topic (encode-keyword kind)
+                text author host (encode-data data) reply-to key
+                (and ttl (encode-time (+ now ttl)))))
     (%message-at db cursor)))
 
 (defun %message-at (db cursor)
@@ -518,16 +533,26 @@ version after it. → the reservation, or NIL and the refusal condition."
     (%wake store)
     message))
 
-(defmethod c:post-message ((store sql-store) topic kind text &key author host data)
+(defmethod c:post-message ((store sql-store) topic kind text
+                           &key author host data reply-to key ttl)
   (check-type topic c:topic)
   (check-type kind c:board-kind)
   (check-type text string)
   (check-type author %optional-name)
   (check-type host %optional-name)
   (check-type data %plain-data)
+  (check-type key %optional-name)
+  (check-type ttl %ttl)
+  (if (eq kind :answer)
+      (check-type reply-to (integer 1))
+      (check-type reply-to (or null (integer 1))))
   (let* ((now (c:store-now store))
          (message (%with-write (db store)
-                    (%post db now topic kind text author host data))))
+                    (when (or (null reply-to) (%message-at db reply-to))
+                      (%post db now topic kind text author host data
+                             :reply-to reply-to :key key :ttl ttl)))))
+    (unless message
+      (error 'c:message-not-found :cursor reply-to))
     (%wake store)
     message))
 
@@ -584,7 +609,119 @@ AFTER."
   (%with-write (db store)
     (when (%row db "SELECT cursor FROM collab_message WHERE cursor = ?" (list cursor))
       (%run db "DELETE FROM collab_message WHERE cursor = ?" (list cursor))
+      (%run db "DELETE FROM collab_reading WHERE cursor = ?" (list cursor))
+      ;; what it answered is open again, what it replaced is news again
+      (%run db "UPDATE collab_message SET answered_by = NULL WHERE answered_by = ?" (list cursor))
+      (%run db "UPDATE collab_message SET replaced_by = NULL WHERE replaced_by = ?" (list cursor))
       t)))
+
+(defmethod c:find-message ((store sql-store) cursor)
+  (check-type cursor (integer 1))
+  (%with-db (db store)
+    (%message-at db cursor)))
+
+;;; Inbox. The rules are COLLAB-PROTOCOL:ARRANGE-INBOX; here are the rows.
+
+(defun %reader (db lane host now)
+  "→ the cursors SEEN and RELEASES of LANE on HOST: up to where nothing is unread, and
+the last release counted."
+  (let ((row (%row db "SELECT seen, releases FROM collab_reader WHERE lane = ? AND host = ?"
+                   (list lane host))))
+    (if row
+        (values (getf row :seen) (getf row :releases))
+        (let* ((first (getf (%row db "SELECT MIN(cursor) AS first FROM collab_message WHERE time > ?"
+                                  (list (encode-time (- now c:+first-reading+))))
+                            :first))
+               (cursor (if first (1- first) (%last-id db "message"))))
+          (values cursor cursor)))))
+
+(defun %unread (db seen topics lane host)
+  "→ the messages on TOPICS after SEEN that LANE on HOST has not read, without the
+notices of published versions."
+  (mapcar #'%message
+          (%rows db (format nil "SELECT * FROM collab_message AS m WHERE cursor > ? AND topic IN (~{~*?~^, ~})
+ AND NOT EXISTS (SELECT 1 FROM collab_published AS p WHERE p.cursor = m.cursor)
+ AND NOT EXISTS (SELECT 1 FROM collab_reading AS r
+  WHERE r.cursor = m.cursor AND r.lane = ? AND r.host = ?) ORDER BY cursor"
+                            topics)
+                 (append (list seen) (mapcar #'encode-data topics) (list lane host)))))
+
+(defun %open-questions (db lane host)
+  "→ the unanswered questions to LANE that it has read on HOST."
+  (mapcar #'%message
+          (%rows db "SELECT m.* FROM collab_reading AS r JOIN collab_message AS m ON m.cursor = r.cursor
+ WHERE r.lane = ? AND r.host = ? AND m.topic = ? AND m.kind = 'question'
+ AND m.answered_by IS NULL ORDER BY m.cursor"
+                 (list lane host (encode-data (list :lane lane))))))
+
+(defun %releases (db after)
+  (mapcar #'%message
+          (%rows db "SELECT m.* FROM collab_published AS p JOIN collab_message AS m ON m.cursor = p.cursor
+ WHERE p.cursor > ? ORDER BY p.cursor"
+                 (list after))))
+
+(defmethod c:read-inbox ((store sql-store) lane host &key repos (limit 8) peek)
+  (check-type lane %name)
+  (check-type host %name)
+  (check-type repos %name-list)
+  (check-type limit (integer 1))
+  (let ((now (c:store-now store)))
+    (flet ((inbox (db seen counted)
+             (let ((repos (append repos
+                                  (loop for row in (%live-lane-rows db now :lane lane)
+                                        when (getf row :repo) collect it))))
+               (c:arrange-inbox (%unread db seen (c:inbox-topics lane host repos) lane host)
+                                (%open-questions db lane host)
+                                (%releases db counted)
+                                :lane lane :host host :repos repos :now now :limit limit))))
+      (if peek
+          (%with-db (db store)
+            (multiple-value-call #'inbox db (%reader db lane host now)))
+          (%with-write (db store)
+            (multiple-value-bind (seen counted) (%reader db lane host now)
+              (let ((inbox (inbox db seen counted))
+                    (newest (%last-id db "message")))
+                (dolist (message (c:inbox-messages inbox))
+                  (%run db "INSERT INTO collab_reading (cursor, lane, host, time) VALUES (?, ?, ?, ?)"
+                        (list (c:message-cursor message) lane host (encode-time now))))
+                (%run db "INSERT OR REPLACE INTO collab_reader (lane, host, time, seen, releases)
+ VALUES (?, ?, ?, ?, ?)"
+                      (list lane host (encode-time now)
+                            (if (zerop (c:inbox-more inbox)) newest seen) newest))
+                inbox)))))))
+
+(defmethod c:message-readings ((store sql-store) cursor)
+  (check-type cursor (integer 1))
+  (multiple-value-bind (found rows)
+      (%with-db (db store)
+        (values (%message-at db cursor)
+                (%rows db "SELECT * FROM collab_reading WHERE cursor = ? ORDER BY time, rowid"
+                       (list cursor))))
+    (unless found
+      (error 'c:message-not-found :cursor cursor))
+    (loop for row in rows
+          collect (make-instance 'c:reading :lane (getf row :lane) :host (getf row :host)
+                                            :time (getf row :time)))))
+
+(defmethod c:waiting-messages ((store sql-store) host)
+  (check-type host %name)
+  (let ((now (c:store-now store)))
+    (%with-db (db store)
+      ;; only lanes with a message to them: most lanes have none
+      (loop for (nil lane) in (%rows db "SELECT lane FROM collab_lane WHERE host = ? AND expires_at > ?
+ UNION SELECT lane FROM collab_reader WHERE host = ? AND time > ? ORDER BY lane"
+                                     (list host (encode-time now)
+                                           host (encode-time (- now c:+first-reading+))))
+            for topic = (list :lane lane)
+            for unread = (and (%row db "SELECT cursor FROM collab_message WHERE topic = ? LIMIT 1"
+                                    (list (encode-data topic)))
+                              (%unread db (%reader db lane host now) (list topic) lane host))
+            for news = (and unread
+                            (c:inbox-messages
+                             (c:arrange-inbox unread '() '() :lane lane :host host :now now
+                                                             :limit (length unread))))
+            when news
+              collect (cons lane news)))))
 
 ;;; Work queue
 
