@@ -214,6 +214,20 @@
     (s:with-sql-store (a :database-name file :ensure-schema nil)
       (ok (= 0 (c:board-cursor a))))))
 
+(deftest store-records-reads-a-file-that-another-store-writes
+  (with-file (file)
+    (s:with-sql-store (writer :database-name file)
+      (c:post-message writer :everyone :notice "one")
+      (let ((digest (c:store-records writer)))
+        (s:with-sql-store (reader :database-name file :ensure-schema nil)
+          (ok (equal digest (c:store-records reader)))
+          (c:post-message writer :everyone :notice "two")
+          (let ((copy (c:load-records (c:make-memory-store) (c:store-records reader))))
+            (ok (equal '("one" "two") (texts (c:read-messages copy))))
+            (ok (= 3 (c:message-cursor (c:post-message copy :everyone :notice "three"))))
+            (testing "the file is as it was"
+              (ok (equal '("one" "two") (texts (c:read-messages writer)))))))))))
+
 (deftest make-sql-store-takes-a-file-or-a-connection
   (ok (signals (s:make-sql-store) 's:sql-store-error))
   (with-file (file)

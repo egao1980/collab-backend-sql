@@ -864,3 +864,76 @@ OFFERS. → the task or NIL."
                    (append (when state (list (encode-keyword state)))
                            (when asker (list asker))
                            (when taker (list taker)))))))
+
+;;; Everything as plain data. One read transaction: another connection may be
+;;; writing to the file.
+
+(defun %set-plist (&rest plist)
+  "PLIST without the keys whose value is NIL."
+  (loop for (key value) on plist by #'cddr
+        when value
+          collect key and collect value))
+
+(defun %host-value (row)
+  (%set-plist :os (getf row :os) :arch (getf row :arch)
+              :offers (decode-data (getf row :offers)) :last-seen (getf row :last_seen)))
+
+(defun %lane-value (row)
+  (%set-plist :host (getf row :host) :repo (getf row :repo) :path (getf row :path)
+              :branch (getf row :branch) :pids (decode-data (getf row :pids))
+              :state (decode-keyword (getf row :state) +lane-states+)
+              :expires-at (getf row :expires_at) :ttl (getf row :ttl)))
+
+(defun %message-value (row)
+  (%set-plist :time (getf row :time) :topic (decode-data (getf row :topic))
+              :kind (decode-keyword (getf row :kind) +kinds+) :text (getf row :text)
+              :author (getf row :author) :host (getf row :host)
+              :data (decode-data (getf row :data)) :reply-to (getf row :reply_to)
+              :key (getf row :msg_key) :expires-at (getf row :expires_at)
+              :answered-by (getf row :answered_by) :replaced-by (getf row :replaced_by)))
+
+(defun %task-value (row)
+  (%set-plist :what (getf row :what) :asker (getf row :asker)
+              :asker-host (getf row :asker_host) :item (getf row :item)
+              :needs (decode-data (getf row :needs)) :data (decode-data (getf row :data))
+              :state (decode-keyword (getf row :state) +task-states+)
+              :taker (getf row :taker) :taker-host (getf row :taker_host)
+              :outcome (decode-keyword (getf row :outcome) +outcomes+)
+              :log (getf row :log) :ref (getf row :ref) :posted-at (getf row :posted_at)))
+
+(defun %readings-rows (rows)
+  "ROWS of collab_reading, by cursor, as one record for each message."
+  (let ((records '()))
+    (dolist (row rows (nreverse records))
+      (let ((cursor (getf row :cursor)))
+        (unless (eql cursor (second (first records)))
+          (push (list :readings cursor '()) records))
+        (setf (third (first records))
+              (append (third (first records))
+                      (list (list (getf row :lane) (getf row :host) (getf row :time)))))))))
+
+(defmethod c:store-records ((store sql-store))
+  (%with-db (db store)
+    (sql:with-transaction (db)
+      (flet ((records (kind table key value)
+               (loop for row in (%rows db (format nil "SELECT * FROM ~A" table))
+                     collect (list kind (funcall key row) (funcall value row))))
+             (column (name)
+               (lambda (row) (getf row name)))
+             (pair (a b)
+               (lambda (row) (list (getf row a) (getf row b)))))
+        (nconc
+         (records :counter "collab_counter"
+                  (lambda (row) (decode-keyword (getf row :name) '(:message :task)))
+                  (column :value))
+         (records :host "collab_host" (column :id) #'%host-value)
+         (records :lane "collab_lane" (pair :lane :item) #'%lane-value)
+         (records :reservation "collab_reservation" (pair :repo :version)
+                  (lambda (row) (list :lane (getf row :lane) :expires-at (getf row :expires_at))))
+         (records :published "collab_published" (pair :repo :version) (column :cursor))
+         (records :message "collab_message" (column :cursor) #'%message-value)
+         (records :reader "collab_reader" (pair :lane :host)
+                  (lambda (row) (list :time (getf row :time) :seen (getf row :seen)
+                                      :releases (getf row :releases))))
+         (%readings-rows (%rows db "SELECT * FROM collab_reading ORDER BY cursor, time, rowid"))
+         (records :task "collab_task" (column :id) #'%task-value))))))
