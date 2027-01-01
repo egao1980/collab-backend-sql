@@ -1,6 +1,6 @@
 (in-package #:collab-backend-sql)
 
-;;; Schema, version 3. Plain tables, one per record kind. collab_schema
+;;; Schema, version 5. Plain tables, one per record kind. collab_schema
 ;;; holds the version: ENSURE-SCHEMA runs the steps of +MIGRATIONS+ above the
 ;;; recorded version and records the new one, so it is safe to run on every
 ;;; open. A later version adds its steps to +MIGRATIONS+.
@@ -17,15 +17,19 @@
 ;;;                     host, data
 ;;; collab_task         id → what, asker, asker_host, item, needs, data,
 ;;;                     state, taker, taker_host, outcome, log, ref,
-;;;                     posted_at
+;;;                     posted_at; bid_call, bids (data, version 5)
 ;;; collab_counter      name ('message', 'task') → the last cursor or id
 ;;;                     handed out, kept when rows are deleted (version 3)
 ;;;
 ;;; Rows are never read for anything but their values: no column holds
 ;;; code, and no op acts on a message's or a task's text or data.
 
-(defconstant +schema-version+ 4
+(defconstant +schema-version+ 5
   "The collab schema version this store writes.")
+
+(defconstant +oldest-read-schema+ 4
+  "The oldest version whose records a store reads without ENSURE-SCHEMA: what
+came after it are columns that are NULL for its records.")
 
 (defparameter +migrations+
   '((1
@@ -148,7 +152,11 @@
   time NUMERIC NOT NULL,
   PRIMARY KEY (cursor, lane, host)
 )"
-     "CREATE INDEX collab_reading_reader_idx ON collab_reading (lane, host)"))
+     "CREATE INDEX collab_reading_reader_idx ON collab_reading (lane, host)")
+    (5
+     ;; tasks that ask for bids (collab-protocol 0.7.0): NULL for every other task
+     "ALTER TABLE collab_task ADD COLUMN bid_call TEXT"
+     "ALTER TABLE collab_task ADD COLUMN bids TEXT"))
   "(VERSION statement…) in order: the statements that bring a database from
 the version before to VERSION.")
 
