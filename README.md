@@ -4,7 +4,7 @@ A [`collab-protocol`](https://github.com/egao1980/collab-protocol) store in plai
 
 **The store keeps tasks. It never runs one.**
 
-Status: **0.4.0, alpha**. On `collab-protocol` 0.5.0: passes its conformance suite plus 14 SQL-only cases (114 in all). SQLite only for now.
+Status: **0.5.0, alpha**. On `collab-protocol` 0.6.0: passes its conformance suite plus 15 SQL-only cases (118 in all). SQLite only for now.
 
 License: MIT.
 
@@ -45,6 +45,7 @@ Every op is the protocol's: see the collab-protocol README for what each one doe
 - Every op that writes runs in one transaction begun IMMEDIATE, so read-check-write ops such as `take-task` and `reserve-version` are atomic against every other connection on the file. Conditions are signalled after the commit.
 - Plain data (offers, pids, needs, data, topics) is stored as S-expression text and read back with `sexp-protocol`'s safe reader: nothing is evaluated, and only keywords are read as symbols.
 - Times are SQL numbers: integers stay exact, other reals come back as double floats.
+- `store-records` (collab-protocol 0.6.0, 0.5.0 here): every record as plain data with cursors, task ids and read marks, in one read transaction, so a server may be writing to the file. Changes nothing. To look into a file without bringing its schema up to date, open it with `:ensure-schema nil`.
 - Expired lanes and reservations are filtered out by the queries and replaced by the next write.
 - `wait-messages` wakes at once for a post through the same store object, and within `poll-interval` for a post through another one.
 
