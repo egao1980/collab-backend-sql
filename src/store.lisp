@@ -54,7 +54,8 @@ the caller keeps. CLOCK (a function of no arguments → seconds) and LEASE
 (default time to live, seconds) are as for MAKE-MEMORY-STORE. BUSY-TIMEOUT:
 milliseconds a writer waits for another connection's lock. POLL-INTERVAL:
 seconds between board reads in WAIT-MESSAGES. ENSURE-SCHEMA (default T)
-creates the tables when missing; with NIL the database must have them."
+creates the tables when missing; with NIL the database must have them, and
+one of schema 4 is for reading only."
   (check-type database-name (or null string pathname))
   (check-type clock (or null function symbol))
   (check-type lease (or null (real 0)))
@@ -80,7 +81,7 @@ creates the tables when missing; with NIL the database must have them."
       (if ensure-schema
           (ensure-schema connection)
           (let ((found (schema-version connection)))
-            (unless (eql found +schema-version+)
+            (unless (and found (<= +oldest-read-schema+ found +schema-version+))
               (error 'schema-version-mismatch :found found
                                               :supported +schema-version+))))
       (apply #'make-instance 'sql-store
@@ -143,7 +144,7 @@ creates the tables when missing; with NIL the database must have them."
 (deftype %topic-list () '(and list (satisfies %topic-list-p)))
 
 (defparameter +lane-states+ '(:working :idle :paused))
-(defparameter +task-states+ '(:open :taken :done))
+(defparameter +task-states+ '(:open :bidding :taken :done))
 (defparameter +outcomes+ '(:pass :fail))
 (defparameter +kinds+ '(:notice :question :answer :warning))
 
@@ -188,7 +189,11 @@ creates the tables when missing; with NIL the database must have them."
                  :taker (getf row :taker) :taker-host (getf row :taker_host)
                  :outcome (decode-keyword (getf row :outcome) +outcomes+)
                  :log (getf row :log) :ref (getf row :ref)
-                 :posted-at (getf row :posted_at)))
+                 :posted-at (getf row :posted_at)
+                 :call
+                 (decode-data (getf row :bid_call))
+                 :bids
+                 (mapcar #'c:data-bid (decode-data (getf row :bids)))))
 
 (defun %by-lane (records)
   (sort records #'c:announcement<))
@@ -745,6 +750,13 @@ notices of published versions."
                     (encode-time now)))
         (%task-at db id)))))
 
+(defun %save (db task)
+  "In a write transaction: keep the state, taker and bids of TASK. → the task."
+  (%run db "UPDATE collab_task SET state = ?, taker = ?, taker_host = ?, bids = ? WHERE id = ?"
+        (list (encode-keyword (c:task-state task)) (c:task-taker task) (c:task-taker-host task)
+              (encode-data (mapcar #'c:bid-data (c:task-bids task))) (c:task-id task)))
+  (%task-at db (c:task-id task)))
+
 (defun %take (db id lane host)
   "In a write transaction: task ID taken by LANE on HOST. → the task."
   (%run db "UPDATE collab_task SET state = 'taken', taker = ?, taker_host = ? WHERE id = ?"
@@ -776,7 +788,9 @@ OFFERS. → the task or NIL."
                 (cond ((null task)
                        (values nil (make-condition 'c:task-not-found :id id) offers))
                       ((not (eq :open (c:task-state task)))
-                       (values nil (make-condition 'c:task-already-taken
+                       (values nil (make-condition (if (eq :bidding (c:task-state task))
+                                                       'c:task-wants-bids
+                                                       'c:task-already-taken)
                                                    :id id :taker (c:task-taker task))
                                offers))
                       (t (values (%take db id lane host) nil offers)))))))
@@ -832,13 +846,70 @@ OFFERS. → the task or NIL."
                (refusal (%held-refusal old id lane)))
           (if refusal
               (values nil refusal)
-              (progn
-                (%run db "UPDATE collab_task SET state = 'open', taker = NULL, taker_host = NULL WHERE id = ?"
-                      (list id))
-                (values (%task-at db id) nil)))))
+              (values (%save db (c:released-task old)) nil))))
     (when refusal
       (error refusal))
     task))
+
+;;; Bids. What happens to the task, and who wins, is in the protocol.
+
+(defmethod c:call-for-bids ((store sql-store) what asker
+                            &key host item needs data (by '(:fit :cost :ready)) within)
+  (check-type what string)
+  (check-type asker %name)
+  (check-type host %optional-name)
+  (check-type item %optional-name)
+  (check-type needs %plain-list)
+  (check-type data %plain-data)
+  (let* ((now (c:store-now store))
+         (call (c:make-call now :by by :within within)))
+    (%with-write (db store)
+      (let ((id (%next-id db "task")))
+        (%run db "INSERT INTO collab_task (id, what, asker, asker_host, item, needs, data, state, posted_at, bid_call)
+ VALUES (?, ?, ?, ?, ?, ?, ?, 'bidding', ?, ?)"
+              (list id what asker host item (encode-data needs) (encode-data data)
+                    (encode-time now) (encode-data call)))
+        (%task-at db id)))))
+
+(defun %change-bidding (store id function &key now event author host)
+  "Keep what FUNCTION makes of task ID, a task or NIL and a refusal, and post the
+notice of EVENT when there is one. → the new task or NIL. Signals the refusal."
+  (multiple-value-bind (task refusal)
+      (%with-write (db store)
+        (multiple-value-bind (task refusal) (funcall function (%task-at db id))
+          (when (and task event)
+            (multiple-value-bind (topic text data key) (c:task-notice task event)
+              (%post db now topic :notice text author host data :key key)))
+          (values (and task (%save db task)) refusal)))
+    (when refusal
+      (error refusal))
+    (when (and task event)
+      (%wake store))
+    task))
+
+(defmethod c:place-bid ((store sql-store) id lane
+                        &key host (offers nil offers-p) fit cost within)
+  (check-type id integer)
+  (check-type host %optional-name)
+  (let* ((now (c:store-now store))
+         (known (and host (not offers-p) (c:find-host store host)))
+         (bid (c:make-bid lane now :host host :fit fit :cost cost :within within
+                                   :offers (if known (c:host-offers known) offers))))
+    (%change-bidding store id (lambda (task) (c:task-with-bid task id bid))
+                     :now now :event :task-bid :author lane :host host)))
+
+(defmethod c:withdraw-bid ((store sql-store) id lane)
+  (check-type id integer)
+  (check-type lane %name)
+  (and (%change-bidding store id (lambda (task) (c:task-without-bid task id lane)))
+       t))
+
+(defmethod c:award-task ((store sql-store) id lane)
+  (check-type id integer)
+  (check-type lane %name)
+  (let ((now (c:store-now store)))
+    (%change-bidding store id (lambda (task) (c:awarded-task task id lane now))
+                     :now now :event :task-awarded :author lane)))
 
 (defmethod c:delete-task ((store sql-store) id)
   (check-type id (integer 1))
@@ -853,7 +924,7 @@ OFFERS. → the task or NIL."
     (%task-at db id)))
 
 (defmethod c:list-tasks ((store sql-store) &key state asker taker)
-  (check-type state (or null (member :open :taken :done)))
+  (check-type state (or null (member :open :bidding :taken :done)))
   (check-type asker %optional-name)
   (check-type taker %optional-name)
   (mapcar #'%task
@@ -899,7 +970,7 @@ OFFERS. → the task or NIL."
               :state (decode-keyword (getf row :state) +task-states+)
               :taker (getf row :taker) :taker-host (getf row :taker_host)
               :outcome (decode-keyword (getf row :outcome) +outcomes+)
-              :log (getf row :log) :ref (getf row :ref) :posted-at (getf row :posted_at)))
+              :log (getf row :log) :ref (getf row :ref) :posted-at (getf row :posted_at) :call (decode-data (getf row :bid_call)) :bids (decode-data (getf row :bids))))
 
 (defun %readings-rows (rows)
   "ROWS of collab_reading, by cursor, as one record for each message."

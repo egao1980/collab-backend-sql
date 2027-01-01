@@ -4,7 +4,7 @@ A [`collab-protocol`](https://github.com/egao1980/collab-protocol) store in plai
 
 **The store keeps tasks. It never runs one.**
 
-Status: **0.5.0, alpha**. On `collab-protocol` 0.6.0: passes its conformance suite plus 15 SQL-only cases (118 in all). SQLite only for now.
+Status: **0.6.0, alpha**. On `collab-protocol` 0.7.0: passes its conformance suite plus 16 SQL-only cases (142 in all). SQLite only for now.
 
 License: MIT.
 
@@ -30,10 +30,10 @@ Every op is the protocol's: see the collab-protocol README for what each one doe
   - `clock`, `lease`: as for `make-memory-store` (default `get-universal-time`, 300 s).
   - `busy-timeout`: milliseconds a writer waits for another connection's lock (default 5000).
   - `poll-interval`: seconds between board reads while `wait-messages` waits for posts made through other connections (default 1/4).
-  - `ensure-schema` (default T): create the tables when they are missing. With NIL the database must have them already.
+  - `ensure-schema` (default T): create the tables when they are missing. With NIL the database must have them already; one of schema 4 can be read so, and is left as it is.
 - `(close-store store)`, `(with-sql-store (var &rest args) &body body)`.
 - `(sql-store-connection store)`, `(sql-store-poll-interval store)`.
-- `(ensure-schema connection)` → the version. `(schema-version connection)` → the version in the database or NIL. `+schema-version+` = 4.
+- `(ensure-schema connection)` → the version. `(schema-version connection)` → the version in the database or NIL. `+schema-version+` = 5.
 
 ## How it stores
 
@@ -41,6 +41,7 @@ Every op is the protocol's: see the collab-protocol README for what each one doe
 - Schema 2 (0.2.0): `collab_lane` has one row per (lane, item), as collab-protocol 0.3.0 wants; a schema 1 file keeps its rows. A 0.1 store refuses a schema 2 file (`schema-version-mismatch`).
 - Schema 3 (0.3.0): `collab_counter`, seeded from the highest cursor and task id, so `delete-message` and `delete-task` never free a number for reuse. A 0.2 store refuses a schema 3 file.
 - Schema 4 (0.4.0): replies, keys and expiry on `collab_message`; `collab_reader` (what each lane on a host has read up to) and `collab_reading` (who got which message). Existing records stay. A 0.3 store refuses a schema 4 file: keep a copy of the file to go back.
+- Schema 5 (0.6.0): `bid_call` and `bids` on `collab_task`, for tasks that ask for bids (collab-protocol 0.7.0); NULL for every other task. Existing records stay. A 0.5 store refuses a schema 5 file: keep a copy of the file to go back.
 - `delete-message`, `delete-task` and `delete-reservation` (collab-protocol 0.4.0) each check and delete in one transaction.
 - Every op that writes runs in one transaction begun IMMEDIATE, so read-check-write ops such as `take-task` and `reserve-version` are atomic against every other connection on the file. Conditions are signalled after the commit.
 - Plain data (offers, pids, needs, data, topics) is stored as S-expression text and read back with `sexp-protocol`'s safe reader: nothing is evaluated, and only keywords are read as symbols.
